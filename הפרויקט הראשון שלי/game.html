@@ -1,0 +1,830 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Garden Sniper</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      width: 100vw; height: 100vh;
+      overflow: hidden; cursor: none;
+      user-select: none; background: #000;
+    }
+    canvas { display: block; }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+'use strict';
+
+// ── Images ───────────────────────────────────────────────
+const IMG_FILES = [
+  'הורדה.png',
+  'הורדה (1).png',
+  'הורדה (2).png',
+  'הורדה (3).png',
+  'הורדה (4).png',
+  'הורדה (5).png',
+];
+const IMGS = IMG_FILES.map(f => {
+  const img = new Image();
+  img.src = f;
+  return img;
+});
+
+// ── Canvas ───────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+let W, H;
+const HUD_H = 125;
+
+// ── Audio (Web Audio API) ────────────────────────────────
+const AC = new (window.AudioContext || window.webkitAudioContext)();
+
+function playGunshot() {
+  // White noise burst
+  const dur    = 0.18;
+  const frames = Math.floor(AC.sampleRate * dur);
+  const buf    = AC.createBuffer(1, frames, AC.sampleRate);
+  const data   = buf.getChannelData(0);
+  for (let i = 0; i < frames; i++)
+    data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / frames, 1.8);
+
+  const noise = AC.createBufferSource();
+  noise.buffer = buf;
+  const ng = AC.createGain();
+  ng.gain.setValueAtTime(1.2, AC.currentTime);
+  ng.gain.exponentialRampToValueAtTime(0.001, AC.currentTime + dur);
+  noise.connect(ng); ng.connect(AC.destination);
+  noise.start(); noise.stop(AC.currentTime + dur);
+
+  // Low thud
+  const osc = AC.createOscillator();
+  osc.frequency.setValueAtTime(110, AC.currentTime);
+  osc.frequency.exponentialRampToValueAtTime(35, AC.currentTime + 0.12);
+  const og = AC.createGain();
+  og.gain.setValueAtTime(0.7, AC.currentTime);
+  og.gain.exponentialRampToValueAtTime(0.001, AC.currentTime + 0.12);
+  osc.connect(og); og.connect(AC.destination);
+  osc.start(); osc.stop(AC.currentTime + 0.12);
+}
+
+function playHit() {
+  const osc = AC.createOscillator();
+  osc.type = 'sawtooth';
+  osc.frequency.setValueAtTime(900, AC.currentTime);
+  osc.frequency.exponentialRampToValueAtTime(180, AC.currentTime + 0.1);
+  const g = AC.createGain();
+  g.gain.setValueAtTime(0.55, AC.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime + 0.1);
+  osc.connect(g); g.connect(AC.destination);
+  osc.start(); osc.stop(AC.currentTime + 0.1);
+
+  // Ping echo
+  const osc2 = AC.createOscillator();
+  osc2.frequency.value = 440;
+  const g2 = AC.createGain();
+  g2.gain.setValueAtTime(0.15, AC.currentTime + 0.05);
+  g2.gain.exponentialRampToValueAtTime(0.001, AC.currentTime + 0.4);
+  osc2.connect(g2); g2.connect(AC.destination);
+  osc2.start(AC.currentTime + 0.05); osc2.stop(AC.currentTime + 0.4);
+}
+
+function playMiss() {
+  const osc = AC.createOscillator();
+  osc.frequency.setValueAtTime(260, AC.currentTime);
+  osc.frequency.exponentialRampToValueAtTime(80, AC.currentTime + 0.15);
+  const g = AC.createGain();
+  g.gain.setValueAtTime(0.28, AC.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime + 0.15);
+  osc.connect(g); g.connect(AC.destination);
+  osc.start(); osc.stop(AC.currentTime + 0.15);
+}
+
+// ── Config ───────────────────────────────────────────────
+const MAX_MISSES     = 5;
+const TARGET_LIFE    = 10000;
+const MAX_TARGETS    = 2;
+const BREATH_MAX     = 2800;
+
+// ── State ────────────────────────────────────────────────
+let mx = 400, my = 300;
+let scoped      = false;
+let breathHeld  = false;
+let breathTimer = 0;
+let swayX = 0, swayY = 0, swayT = 0;
+
+let targets  = [];
+let effects  = [];
+let shots    = 0, hits = 0, misses = 0;
+let gameActive = false, gameOver = false;
+let spawnTimer = 0, lastTime = 0;
+let idCounter  = 0;
+
+let lanes  = [];
+let plants = [];
+
+// Touch state
+let touchStartTime  = 0;
+let scopeTimeout    = null;
+let primaryTouchId  = null;
+const isMobile = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+
+// ── Scene ────────────────────────────────────────────────
+function resize() {
+  W = canvas.width  = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+  buildScene();
+}
+
+function buildScene() {
+  const gY = H - HUD_H - 20;
+  lanes = [
+    { y: gY - 95,  sz: 0.42, depth: 0 },
+    { y: gY - 48,  sz: 0.68, depth: 1 },
+    { y: gY,       sz: 0.95, depth: 2 },
+  ];
+  plants = [
+    // depth 0 — back
+    { x: W*0.12, y: gY-95,  type:'tree',  sz:0.48, depth:0 },
+    { x: W*0.48, y: gY-95,  type:'bush',  sz:0.46, depth:0 },
+    { x: W*0.84, y: gY-95,  type:'tree',  sz:0.50, depth:0 },
+    // depth 1 — mid
+    { x: W*0.28, y: gY-48,  type:'bush',  sz:0.70, depth:1 },
+    { x: W*0.72, y: gY-48,  type:'tree',  sz:0.72, depth:1 },
+    // depth 2 — front
+    { x: W*0.18, y: gY,     type:'tree',  sz:0.98, depth:2 },
+    { x: W*0.82, y: gY,     type:'bush',  sz:0.93, depth:2 },
+  ];
+}
+
+// ── Target ───────────────────────────────────────────────
+class Target {
+  constructor() {
+    this.id   = idCounter++;
+    this.lane = lanes[Math.floor(Math.random() * lanes.length)];
+    this.sz   = this.lane.sz;
+    this.depth= this.lane.depth;
+    this.img  = IMGS[Math.floor(Math.random() * IMGS.length)];
+
+    this.w = 58 * this.sz;
+    this.h = 95 * this.sz;
+
+    this.dir   = Math.random() > 0.5 ? 1 : -1;
+    this.x     = this.dir === 1 ? -this.w - 10 : W + this.w + 10;
+    this.y     = this.lane.y;
+    this.speed = (55 + Math.random() * 45) * this.sz;
+
+    this.life    = TARGET_LIFE;
+    this.hit     = false;
+    this.hitAge  = 0;
+    this.expired = false;
+    this.alpha   = 0;
+  }
+
+  update(dt) {
+    this.alpha = Math.min(1, this.alpha + dt * 0.006);
+    if (this.hit) { this.hitAge += dt; return; }
+
+    this.x    += this.dir * this.speed * (dt / 1000);
+    this.life -= dt;
+
+    const offscreen = this.x < -(this.w * 2) || this.x > W + this.w * 2;
+    if ((offscreen || this.life <= 0) && !this.expired) {
+      this.expired = true;
+      return 'expired';
+    }
+  }
+
+  isDead() {
+    return (this.expired && !this.hit) || (this.hit && this.hitAge > 750);
+  }
+
+  contains(px, py) {
+    return px >= this.x - this.w / 2 && px <= this.x + this.w / 2 &&
+           py >= this.y - this.h     && py <= this.y + 5;
+  }
+
+  draw() {
+    if (this.alpha <= 0) return;
+    let a = this.alpha;
+    if (this.hit && this.hitAge > 380) a *= Math.max(0, 1 - (this.hitAge - 380) / 370);
+
+    ctx.save();
+    ctx.globalAlpha = a;
+
+    const imgOk = this.img.complete && this.img.naturalWidth > 0;
+    if (imgOk) {
+      if (this.hit && this.hitAge < 130)
+        ctx.filter = 'brightness(4) saturate(0) sepia(1) hue-rotate(320deg)';
+      ctx.drawImage(this.img, this.x - this.w / 2, this.y - this.h, this.w, this.h);
+      ctx.filter = 'none';
+    } else {
+      // fallback silhouette
+      ctx.fillStyle = '#2a2a2a';
+      ctx.fillRect(this.x - this.w / 2, this.y - this.h, this.w, this.h);
+    }
+
+    // Timer strip
+    if (!this.hit && !this.expired) {
+      const pct = Math.max(0, this.life / TARGET_LIFE);
+      const bx  = this.x - this.w / 2;
+      const by  = this.y - this.h - 7;
+      ctx.fillStyle = 'rgba(0,0,0,0.55)';
+      ctx.fillRect(bx, by, this.w, 4);
+      ctx.fillStyle = pct > 0.5 ? '#2ecc71' : pct > 0.25 ? '#f1c40f' : '#e74c3c';
+      ctx.fillRect(bx, by, this.w * pct, 4);
+    }
+
+    ctx.restore();
+  }
+}
+
+// ── Effects ──────────────────────────────────────────────
+class HitSplat {
+  constructor(x, y) {
+    this.x = x; this.y = y; this.age = 0; this.max = 650;
+    this.parts = Array.from({ length: 14 }, () => ({
+      a: Math.random() * Math.PI * 2,
+      v: 35 + Math.random() * 65,
+      r: 2.5 + Math.random() * 4,
+      c: Math.random() > 0.4 ? '#e53935' : '#ff8f00',
+    }));
+  }
+  update(dt) { this.age += dt; }
+  isDead()   { return this.age >= this.max; }
+  draw() {
+    const t = this.age / this.max;
+    ctx.save();
+    ctx.globalAlpha = 1 - t;
+    for (const p of this.parts) {
+      const d = p.v * t;
+      ctx.beginPath();
+      ctx.arc(this.x + Math.cos(p.a)*d, this.y + Math.sin(p.a)*d,
+              p.r * (1 - t * 0.6), 0, Math.PI*2);
+      ctx.fillStyle = p.c;
+      ctx.fill();
+    }
+    // Ring
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, 28 * t, 0, Math.PI*2);
+    ctx.strokeStyle = '#ff6f00';
+    ctx.lineWidth = 3 * (1 - t);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+class BulletTrail {
+  constructor(x1, y1, x2, y2) {
+    this.x1=x1; this.y1=y1; this.x2=x2; this.y2=y2;
+    this.age=0; this.max=220;
+  }
+  update(dt) { this.age += dt; }
+  isDead()   { return this.age >= this.max; }
+  draw() {
+    const t = 1 - this.age / this.max;
+    ctx.save();
+    ctx.globalAlpha = t * 0.65;
+    ctx.strokeStyle = '#fff7a0';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([6, 5]);
+    ctx.beginPath();
+    ctx.moveTo(this.x1, this.y1);
+    ctx.lineTo(this.x2, this.y2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+}
+
+class MissPuff {
+  constructor(x, y) {
+    this.x=x; this.y=y; this.age=0; this.max=320;
+    this.parts = Array.from({length:8}, (_,i) => ({
+      a: (i/8)*Math.PI*2 + (Math.random()-.5)*.8,
+      v: 18 + Math.random()*16,
+    }));
+  }
+  update(dt) { this.age += dt; }
+  isDead()   { return this.age >= this.max; }
+  draw() {
+    const t = 1 - this.age / this.max;
+    ctx.save();
+    ctx.globalAlpha = t * 0.5;
+    ctx.fillStyle = '#ccc';
+    for (const p of this.parts) {
+      const d = p.v * (1 - t);
+      ctx.beginPath();
+      ctx.arc(this.x + Math.cos(p.a)*d, this.y + Math.sin(p.a)*d, 3.5, 0, Math.PI*2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
+// ── Input ────────────────────────────────────────────────
+document.addEventListener('mousemove', e => { mx = e.clientX; my = e.clientY; });
+document.addEventListener('contextmenu', e => e.preventDefault());
+
+document.addEventListener('mousedown', e => {
+  AC.resume();
+  if (e.button === 2) { scoped = true; return; }
+  if (e.button === 0) shoot(e.clientX, e.clientY);
+});
+document.addEventListener('mouseup', e => {
+  if (e.button === 2) { scoped = false; }
+});
+
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); breathHeld = true; }
+});
+document.addEventListener('keyup', e => {
+  if (e.code === 'Space') { breathHeld = false; breathTimer = 0; }
+});
+
+// ── Touch controls ───────────────────────────────────────
+// Tap (<280ms)       = shoot at tap position
+// Hold (≥280ms)      = enter scope, finger moves aim
+// 2nd finger (scoped)= hold breath
+// Release while scoped = shoot + exit scope
+document.addEventListener('touchstart', e => {
+  e.preventDefault();
+  AC.resume();
+  if (e.touches.length === 1) {
+    const t = e.touches[0];
+    primaryTouchId = t.identifier;
+    mx = t.clientX; my = t.clientY;
+    touchStartTime = performance.now();
+    scopeTimeout = setTimeout(() => { scoped = true; }, 280);
+  } else if (e.touches.length === 2 && scoped) {
+    breathHeld = true;
+  }
+}, { passive: false });
+
+document.addEventListener('touchmove', e => {
+  e.preventDefault();
+  for (const t of e.touches) {
+    if (t.identifier === primaryTouchId) {
+      mx = t.clientX; my = t.clientY; break;
+    }
+  }
+}, { passive: false });
+
+document.addEventListener('touchend', e => {
+  e.preventDefault();
+  // Check if primary finger lifted
+  let primaryLifted = true;
+  for (const t of e.touches) {
+    if (t.identifier === primaryTouchId) { primaryLifted = false; break; }
+  }
+  if (primaryLifted) {
+    clearTimeout(scopeTimeout);
+    const elapsed = performance.now() - touchStartTime;
+    if (elapsed < 280) {
+      shoot(mx, my);          // quick tap = hip fire
+    } else if (scoped) {
+      shoot(mx, my);          // release scope = fire
+    }
+    scoped = false; breathHeld = false; breathTimer = 0;
+    primaryTouchId = null;
+  } else if (e.touches.length === 1 && scoped) {
+    breathHeld = false;       // second finger lifted = stop breath hold
+  }
+}, { passive: false });
+
+const BTN_W=220, BTN_H=64;
+function onBtn(ex,ey,bx,by){ return Math.abs(ex-bx)<BTN_W/2 && Math.abs(ey-by)<BTN_H/2; }
+
+function shoot(cx, cy) {
+  AC.resume();
+  if (!gameActive) {
+    const by = gameOver ? H/2+115 : H/2+95;
+    if (onBtn(cx, cy, W/2, by)) startGame();
+    return;
+  }
+  const aimX = mx + (scoped ? swayX : 0);
+  const aimY = my + (scoped ? swayY : 0);
+
+  playGunshot();
+  shots++;
+
+  let gotHit = false;
+  for (const t of targets) {
+    if (!t.hit && !t.expired && t.contains(aimX, aimY)) {
+      t.hit = true; hits++; gotHit = true;
+      playHit();
+      effects.push(new HitSplat(aimX, aimY));
+      effects.push(new BulletTrail(W/2, H - HUD_H + 5, aimX, aimY));
+      break;
+    }
+  }
+  if (!gotHit) {
+    playMiss();
+    misses++;
+    effects.push(new MissPuff(aimX, aimY));
+    if (misses >= MAX_MISSES) endGame();
+  }
+}
+
+// ── Game control ─────────────────────────────────────────
+function startGame() {
+  targets=[]; effects=[];
+  shots=hits=misses=0;
+  spawnTimer=0;
+  gameActive=true; gameOver=false;
+  scoped=false; breathHeld=false; breathTimer=0;
+}
+function endGame() {
+  gameActive=false; gameOver=true; scoped=false;
+}
+
+// ── Loop ─────────────────────────────────────────────────
+function loop(now) {
+  const dt = lastTime ? Math.min(now - lastTime, 80) : 0;
+  lastTime = now;
+
+  // Breathing sway
+  swayT += dt;
+  breathTimer = breathHeld
+    ? Math.min(breathTimer + dt, BREATH_MAX)
+    : Math.max(0, breathTimer - dt * 0.6);
+  const amp = scoped ? Math.max(1.5, 20 * (1 - breathTimer / BREATH_MAX)) : 0;
+  swayX = Math.sin(swayT * 0.00088) * amp + Math.sin(swayT * 0.00210) * amp * 0.35;
+  swayY = Math.cos(swayT * 0.00110) * amp * 0.65;
+
+  if (gameActive) {
+    spawnTimer -= dt;
+    const active = targets.filter(t => !t.hit && !t.expired).length;
+    if (spawnTimer <= 0 && active < MAX_TARGETS) {
+      targets.push(new Target());
+      spawnTimer = 750 + Math.random() * 700;
+    }
+    for (const t of targets) {
+      if (!gameActive) break;
+      if (t.update(dt) === 'expired') {
+        misses++;
+        if (misses >= MAX_MISSES) endGame();
+      }
+    }
+    targets = targets.filter(t => !t.isDead());
+    effects.forEach(e => e.update(dt));
+    effects = effects.filter(e => !e.isDead());
+  }
+
+  render();
+  requestAnimationFrame(loop);
+}
+
+// ── Render ───────────────────────────────────────────────
+function render() {
+  if (scoped) {
+    renderScoped();
+  } else {
+    drawBackground();
+    drawByDepth();
+    drawVignette(0.38);
+    effects.forEach(e => e.draw());
+  }
+  drawHUD();
+  if (!gameActive && !gameOver) drawStartScreen();
+  if (gameOver)                  drawGameOver();
+  if (gameActive)                drawCrosshair();
+}
+
+function renderScoped() {
+  const aimX = mx + swayX;
+  const aimY = my + swayY;
+  const zoom = 2.8;
+  const screenCY = (H - HUD_H) / 2;
+
+  ctx.save();
+  ctx.translate(W / 2, screenCY);
+  ctx.scale(zoom, zoom);
+  ctx.translate(-aimX, -aimY);
+  drawBackground();
+  drawByDepth();
+  ctx.restore();
+
+  // Effects always in screen space
+  effects.forEach(e => e.draw());
+  drawScopeOverlay();
+}
+
+function drawByDepth() {
+  for (let d = 0; d < 3; d++) {
+    targets.filter(t => t.depth === d).forEach(t => t.draw());
+    plants.filter(p => p.depth === d).forEach(p =>
+      p.type === 'tree' ? drawTree(p.x, p.y, p.sz) : drawBush(p.x, p.y, p.sz)
+    );
+  }
+}
+
+// ── Background ───────────────────────────────────────────
+function drawBackground() {
+  const gY = H - HUD_H - 20;
+
+  // Sky
+  const sky = ctx.createLinearGradient(0, 0, 0, gY);
+  sky.addColorStop(0,   '#1c2b1a');
+  sky.addColorStop(0.45,'#2e4a2e');
+  sky.addColorStop(1,   '#5c7a4a');
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, W, gY);
+
+  // Distant fog
+  const fog = ctx.createLinearGradient(0, gY - 120, 0, gY);
+  fog.addColorStop(0, 'rgba(180,210,170,0)');
+  fog.addColorStop(1, 'rgba(180,210,170,0.18)');
+  ctx.fillStyle = fog;
+  ctx.fillRect(0, gY - 120, W, 120);
+
+  // Grass
+  const gr = ctx.createLinearGradient(0, gY - 25, 0, gY + 30);
+  gr.addColorStop(0, '#4a7040');
+  gr.addColorStop(1, '#2d4a28');
+  ctx.fillStyle = gr;
+  ctx.fillRect(0, gY - 25, W, H - HUD_H - (gY - 25));
+}
+
+function drawVignette(str) {
+  const cx=W/2, cy=(H-HUD_H)/2, r=Math.max(W,H)*0.8;
+  const g = ctx.createRadialGradient(cx,cy,r*0.25,cx,cy,r);
+  g.addColorStop(0, 'rgba(0,0,0,0)');
+  g.addColorStop(1, `rgba(0,0,0,${str})`);
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H - HUD_H);
+}
+
+// ── Plants ───────────────────────────────────────────────
+function drawBush(x, y, sz) {
+  ctx.save();
+  const cl = [
+    {ox:0,oy:-15,r:38},{ox:-28,oy:-5,r:30},{ox:28,oy:-5,r:30},
+    {ox:-14,oy:9,r:26},{ox:14,oy:9,r:26},{ox:0,oy:13,r:24},
+  ];
+  ctx.fillStyle = '#1a4a1e';
+  for (const c of cl) { ctx.beginPath(); ctx.arc(x+c.ox*sz,y+c.oy*sz,c.r*sz,0,Math.PI*2); ctx.fill(); }
+  ctx.fillStyle = '#2e7d32';
+  for (const c of cl) { ctx.beginPath(); ctx.arc(x+c.ox*sz-2*sz,y+c.oy*sz-3*sz,c.r*sz*.75,0,Math.PI*2); ctx.fill(); }
+  ctx.fillStyle = '#388e3c';
+  ctx.beginPath(); ctx.arc(x-9*sz,y-22*sz,12*sz,0,Math.PI*2); ctx.fill();
+  // shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.2)';
+  ctx.beginPath(); ctx.ellipse(x,y+4*sz,40*sz,7*sz,0,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+function drawTree(x, y, sz) {
+  ctx.save();
+  // shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.18)';
+  ctx.beginPath(); ctx.ellipse(x,y+4*sz,20*sz,5*sz,0,0,Math.PI*2); ctx.fill();
+  // trunk
+  const tw=13*sz, th=46*sz;
+  ctx.fillStyle = '#3e2723';
+  ctx.fillRect(x-tw/2, y-th, tw, th+8);
+  // foliage
+  const lyr=[
+    {oy:-48,r:50,c:'#1b4a1e'},{oy:-76,r:40,c:'#2e7d32'},
+    {oy:-100,r:30,c:'#388e3c'},{oy:-118,r:20,c:'#43a047'},
+  ];
+  for (const l of lyr) {
+    ctx.beginPath(); ctx.arc(x,y+l.oy*sz,l.r*sz,0,Math.PI*2);
+    ctx.fillStyle=l.c; ctx.fill();
+  }
+  ctx.fillStyle='#4caf50';
+  ctx.beginPath(); ctx.arc(x-10*sz,y-108*sz,10*sz,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+// ── Scope overlay ────────────────────────────────────────
+function drawScopeOverlay() {
+  const cx = W / 2;
+  const cy = (H - HUD_H) / 2;
+  const r  = Math.min(W, H - HUD_H) * 0.39;
+
+  ctx.save();
+
+  // Dark mask outside lens
+  ctx.fillStyle = 'rgba(0,0,0,0.94)';
+  ctx.beginPath();
+  ctx.rect(0, 0, W, H - HUD_H);
+  ctx.arc(cx, cy, r, 0, Math.PI*2, true);
+  ctx.fill('evenodd');
+
+  // Lens rim
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI*2);
+  ctx.strokeStyle = '#111'; ctx.lineWidth = 14; ctx.stroke();
+  ctx.strokeStyle = '#2a2a2a'; ctx.lineWidth = 3; ctx.stroke();
+
+  // Crosshair lines (long)
+  ctx.strokeStyle = 'rgba(0,0,0,0.82)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(cx - r, cy); ctx.lineTo(cx + r, cy);
+  ctx.moveTo(cx, cy - r); ctx.lineTo(cx, cy + r);
+  ctx.stroke();
+
+  // Mil-dot reticle
+  const sp = r / 4;
+  ctx.fillStyle = 'rgba(0,0,0,0.78)';
+  for (let i = -3; i <= 3; i++) {
+    if (i === 0) continue;
+    ctx.beginPath(); ctx.arc(cx + i*sp, cy, 2.5, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(cx, cy + i*sp, 2.5, 0, Math.PI*2); ctx.fill();
+  }
+
+  // Center red dot
+  ctx.beginPath(); ctx.arc(cx, cy, 3, 0, Math.PI*2);
+  ctx.fillStyle = 'rgba(220,50,50,0.85)'; ctx.fill();
+
+  // Breath-hold arc
+  if (breathHeld && breathTimer > 100) {
+    const stab = breathTimer / BREATH_MAX;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r - 18, -Math.PI/2, -Math.PI/2 + stab * Math.PI*2);
+    ctx.strokeStyle = `rgba(50,220,80,${stab * 0.65})`;
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+  }
+
+  // Subtle green lens tint
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI*2);
+  ctx.fillStyle = 'rgba(0,25,5,0.07)'; ctx.fill();
+
+  ctx.restore();
+}
+
+// ── HUD ──────────────────────────────────────────────────
+function drawHUD() {
+  const top = H - HUD_H;
+  ctx.fillStyle = '#0c0c0c';
+  ctx.fillRect(0, top, W, HUD_H);
+  ctx.strokeStyle = '#1e1e1e'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0,top); ctx.lineTo(W,top); ctx.stroke();
+
+  const cy = top + HUD_H / 2;
+  drawStatCircle(W/2 - 90, cy, 38, shots, 'SHOTS', '#4a90d9', '#0c1a2a');
+  drawStatCircle(W/2 + 90, cy, 38, hits,  'HITS',  '#2ecc71', '#0c2a18');
+
+  // Miss pips (right)
+  ctx.fillStyle = '#555'; ctx.font = '11px Courier New';
+  ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+  ctx.fillText('MISSES', W - 20 - (MAX_MISSES-1)*29 - 16, top + 30);
+  for (let i = 0; i < MAX_MISSES; i++) {
+    const bx = W - 20 - (MAX_MISSES-1-i)*29;
+    const by = top + 64;
+    ctx.beginPath(); ctx.arc(bx, by, 11, 0, Math.PI*2);
+    ctx.fillStyle   = i < misses ? '#880e0e' : '#1a1a1a'; ctx.fill();
+    ctx.strokeStyle = i < misses ? '#e53935' : '#333'; ctx.lineWidth=2; ctx.stroke();
+    if (i < misses) {
+      ctx.fillStyle='#ff8a80'; ctx.font='bold 13px Courier New';
+      ctx.textAlign='center'; ctx.textBaseline='middle';
+      ctx.fillText('✕', bx, by);
+    }
+  }
+
+  // Scope status (left)
+  ctx.textAlign='left'; ctx.textBaseline='middle';
+  ctx.fillStyle='#444'; ctx.font='11px Courier New';
+  ctx.fillText(isMobile ? 'HOLD — SCOPE' : 'RMB — SCOPE', 18, top + 22);
+  ctx.fillStyle = scoped ? '#2ecc71' : '#333';
+  ctx.font='bold 12px Courier New';
+  ctx.fillText(scoped ? '● SCOPED' : '○ HIP FIRE', 18, top + 42);
+  if (scoped) {
+    ctx.fillStyle = breathHeld ? '#2ecc71' : '#555';
+    ctx.font = '11px Courier New';
+    ctx.fillText(isMobile ? '2nd FINGER — BREATH' : 'SPACE — HOLD BREATH', 18, top + 60);
+    if (breathHeld) {
+      const pct = breathTimer / BREATH_MAX;
+      ctx.fillStyle='#1a2a1a';
+      ctx.fillRect(18, top + 74, 160, 6);
+      ctx.fillStyle=`rgb(${Math.round(50+pct*50)},${Math.round(180+pct*40)},${Math.round(50+pct*30)})`;
+      ctx.fillRect(18, top + 74, 160 * pct, 6);
+    }
+  }
+
+  // Accuracy (center-bottom)
+  const acc = shots > 0 ? Math.round((hits/shots)*100) : 0;
+  ctx.fillStyle='#3a3a3a'; ctx.font='10px Courier New';
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText('ACCURACY', W/2, top + HUD_H - 28);
+  ctx.fillStyle = acc>=70?'#2ecc71':acc>=40?'#f1c40f':'#e74c3c';
+  ctx.font='bold 20px Courier New';
+  ctx.fillText(acc+'%', W/2, top + HUD_H - 12);
+}
+
+function drawStatCircle(cx, cy, r, val, label, color, bg) {
+  ctx.save();
+  ctx.beginPath(); ctx.arc(cx,cy,r,0,Math.PI*2);
+  ctx.fillStyle=bg; ctx.fill();
+  ctx.strokeStyle=color; ctx.lineWidth=3; ctx.stroke();
+  ctx.fillStyle=color;
+  ctx.font=`bold ${val>99?19:25}px Courier New`;
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText(val,cx,cy);
+  ctx.fillStyle='#4a4a4a'; ctx.font='11px Courier New';
+  ctx.fillText(label,cx,cy+r+14);
+  ctx.restore();
+}
+
+// ── Crosshair ────────────────────────────────────────────
+function drawCrosshair() {
+  if (scoped) return;
+  const s=17, g=5;
+  ctx.save();
+  ctx.translate(mx, my);
+  ctx.strokeStyle='rgba(255,255,255,0.88)'; ctx.lineWidth=1.5;
+  ctx.shadowColor='#000'; ctx.shadowBlur=4;
+  ctx.beginPath();
+  ctx.moveTo(-s,0); ctx.lineTo(-g,0);
+  ctx.moveTo(g,0);  ctx.lineTo(s,0);
+  ctx.moveTo(0,-s); ctx.lineTo(0,-g);
+  ctx.moveTo(0,g);  ctx.lineTo(0,s);
+  ctx.stroke();
+  ctx.shadowBlur=0;
+  ctx.beginPath(); ctx.arc(0,0,g-1,0,Math.PI*2);
+  ctx.strokeStyle='rgba(220,80,80,0.8)'; ctx.lineWidth=1; ctx.stroke();
+  ctx.restore();
+}
+
+// ── Overlays ─────────────────────────────────────────────
+function drawStartScreen() {
+  ctx.fillStyle='rgba(0,0,0,0.78)';
+  ctx.fillRect(0,0,W,H-HUD_H);
+  ctx.save();
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+
+  ctx.font='bold 70px Courier New';
+  ctx.fillStyle='#8ecfff';
+  ctx.shadowColor='#3a80c0'; ctx.shadowBlur=28;
+  ctx.fillText('GARDEN SNIPER', W/2, H/2-100);
+  ctx.shadowBlur=0;
+
+  ctx.font='15px Courier New'; ctx.fillStyle='#777';
+  if (isMobile) {
+    ctx.fillText('TAP = Fire  ·  HOLD = Scope  ·  2nd FINGER = Hold Breath', W/2, H/2-38);
+  } else {
+    ctx.fillText('RMB = Scope  ·  SPACE = Hold Breath  ·  LMB = Fire', W/2, H/2-38);
+  }
+  ctx.fillText(`${MAX_MISSES} misses = disqualified  ·  ${TARGET_LIFE/1000}s per target`, W/2, H/2-14);
+  ctx.restore();
+  drawBtn(W/2, H/2+95, 'START');
+}
+
+function drawGameOver() {
+  ctx.fillStyle='rgba(4,0,0,0.84)';
+  ctx.fillRect(0,0,W,H-HUD_H);
+  ctx.save();
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+
+  ctx.font='bold 84px Courier New';
+  ctx.fillStyle='#e53935';
+  ctx.shadowColor='#e53935'; ctx.shadowBlur=42;
+  ctx.fillText('GAME OVER', W/2, H/2-100);
+  ctx.shadowBlur=0;
+
+  const acc = shots>0 ? Math.round((hits/shots)*100) : 0;
+  ctx.font='19px Courier New'; ctx.fillStyle='#aaa';
+  ctx.fillText(`Shots: ${shots}   ·   Hits: ${hits}   ·   Accuracy: ${acc}%`, W/2, H/2-22);
+  ctx.restore();
+  drawBtn(W/2, H/2+115, 'START');
+}
+
+function drawBtn(cx, cy, label) {
+  const bw=220, bh=64, r=10;
+  const hover = Math.abs(mx-cx)<bw/2 && Math.abs(my-cy)<bh/2;
+  ctx.save();
+  ctx.shadowColor='#27ae60'; ctx.shadowBlur=hover?26:9;
+  roundRect(cx-bw/2, cy-bh/2, bw, bh, r);
+  ctx.fillStyle=hover?'#27ae60':'#1a6b30'; ctx.fill();
+  ctx.shadowBlur=0;
+  ctx.fillStyle='#fff'; ctx.font='bold 30px Courier New';
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText(label, cx, cy);
+  ctx.restore();
+}
+
+function roundRect(x,y,w,h,r) {
+  ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y);
+  ctx.quadraticCurveTo(x+w,y,x+w,y+r);
+  ctx.lineTo(x+w,y+h-r);
+  ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+  ctx.lineTo(x+r,y+h);
+  ctx.quadraticCurveTo(x,y+h,x,y+h-r);
+  ctx.lineTo(x,y+r);
+  ctx.quadraticCurveTo(x,y,x+r,y);
+  ctx.closePath();
+}
+
+// ── Boot ─────────────────────────────────────────────────
+resize();
+window.addEventListener('resize', resize);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
